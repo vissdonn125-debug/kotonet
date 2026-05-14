@@ -1,0 +1,31 @@
+# Secrets
+config/secrets.env
+*.env
+
+# Runtime data (scanned PDFs)
+ScanRoot/00_Incoming/**/*.pdf
+ScanRoot/10_Processing/*.pdf
+ScanRoot/20_Output/**/*.pdf
+ScanRoot/30_Sent/**/*.pdf
+ScanRoot/90_NeedCheck/*.pdf
+ScanRoot/99_Error/*.pdf
+test_pdfs/*.pdf
+
+# Logs
+logs/*.csv
+logs/*.log
+
+# Library DLLs (installed by bin/Setup.ps1)
+bin/Lib/*.dll
+bin/Lib/*.xml
+
+# Tesseract trained data (installed manually for Phase 1.5+)
+config/tesseract/*.traineddata
+
+# Windows
+*.tmp
+Thumbs.db
+desktop.ini
+
+# PowerShell
+*.psm1.bak

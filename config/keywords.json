@@ -1,0 +1,6 @@
+{
+  "_comment": "Phase 2 で Tesseract OCR と組み合わせて使う辞書。Phase 1 では未使用。",
+  "drawing": ["図面", "縮尺", "図面番号", "製図", "Drawing", "Scale", "DWG"],
+  "estimate": ["御見積", "見積書", "見積金額", "合計金額", "Quotation", "Estimate"],
+  "order": ["注文書", "発注書", "注文番号", "Order", "Purchase Order"]
+}

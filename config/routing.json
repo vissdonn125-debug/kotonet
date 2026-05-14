@@ -1,0 +1,26 @@
+{
+  "drawing": {
+    "to": ["REPLACE_ME_drawing@example.co.jp"],
+    "cc": [],
+    "subject": "図面送付（{filename}）",
+    "body": "お疲れさまです。\n図面を添付します。\n\nファイル: {filename}\n受信日時: {timestamp}\n\n--\n本メールは scan-router により自動送信されています。"
+  },
+  "estimate": {
+    "to": ["REPLACE_ME_estimate@example.co.jp"],
+    "cc": [],
+    "subject": "見積書送付（{filename}）",
+    "body": "お疲れさまです。\n見積書を添付します。\n\nファイル: {filename}\n受信日時: {timestamp}\n\n--\n本メールは scan-router により自動送信されています。"
+  },
+  "order": {
+    "to": ["REPLACE_ME_order@example.co.jp"],
+    "cc": [],
+    "subject": "注文書送付（{filename}）",
+    "body": "お疲れさまです。\n注文書を添付します。\n\nファイル: {filename}\n受信日時: {timestamp}\n\n--\n本メールは scan-router により自動送信されています。"
+  },
+  "other": {
+    "to": ["REPLACE_ME_other@example.co.jp"],
+    "cc": [],
+    "subject": "書類送付（{filename}）",
+    "body": "お疲れさまです。\n書類を添付します。\n\nファイル: {filename}\n受信日時: {timestamp}\n\n--\n本メールは scan-router により自動送信されています。"
+  }
+}
