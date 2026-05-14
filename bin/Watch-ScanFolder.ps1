@@ -2,20 +2,28 @@
 .SYNOPSIS
   scan-router エントリーポイント
 .DESCRIPTION
-  ScanRoot\00_Incoming を 1 回スキャンし、見つかった PDF を
-  分類 → 向き補正 → ファイル名統一 → メール送信 → 30_Sent\ へ移動する。
+  ScanRoot\00_Incoming を 1 回スキャンし、見つかった PDF を分類 → 向き補正 →
+  ファイル名統一 → メール送信 → 30_Sent\ へ移動する。
   タスクスケジューラから 1 分間隔で呼び出される想定。
+
+  動作モード:
+    - dry_run=true (config) or -DryRun (CLI): ファイル移動・回転・送信を行わず
+      実行予定だけ CSV ログ + コンソールに出す（読み取り専用）
+    - test_mode=true (config): routing.json の宛先を無視して test_recipient のみに送信
+
+  run.lock により二重起動を防止。古い lock は lock_stale_after_minutes 経過で破棄。
+  ファイル安定性チェック: 最終更新 10s 以上前 + サイズ 2 回取得して同一であること。
+
 .PARAMETER RootPath
   scan-router のルートディレクトリ（既定: スクリプトの親）
 .PARAMETER InboxPath
   監視対象フォルダ（既定: $RootPath\ScanRoot\00_Incoming）
 .PARAMETER DryRun
-  指定すると分類・整形まで実行してメール送信をスキップ。
-  失敗時は 99_Error\ へ移動、判定不能は 90_NeedCheck\ へ移動する点は同じ。
+  CLI 強制 dry_run。指定すると config の dry_run 設定によらず読み取り専用動作。
 .EXAMPLE
-  pwsh -File bin\Watch-ScanFolder.ps1
+  powershell -File bin\Watch-ScanFolder.ps1
 .EXAMPLE
-  pwsh -File bin\Watch-ScanFolder.ps1 -InboxPath test_pdfs -DryRun
+  powershell -File bin\Watch-ScanFolder.ps1 -InboxPath test_pdfs -DryRun
 #>
 [CmdletBinding()]
 param(
@@ -35,13 +43,15 @@ $routingPath     = Join-Path $RootPath "config\routing.json"
 $appsettings = Get-Content $appsettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $routing     = Get-Content $routingPath     -Raw -Encoding UTF8 | ConvertFrom-Json
 
+# 実効モードを決定: CLI -DryRun は強制 true、それ以外は config を見る
+$effectiveDryRun = $DryRun.IsPresent -or [bool]$appsettings.mail.dry_run
+$testMode        = [bool]$appsettings.mail.test_mode
+
 $scanRoot = Join-Path $RootPath "ScanRoot"
 if ([string]::IsNullOrWhiteSpace($InboxPath)) {
     $InboxPath = Join-Path $scanRoot "00_Incoming"
-} else {
-    if (-not [System.IO.Path]::IsPathRooted($InboxPath)) {
-        $InboxPath = Join-Path $RootPath $InboxPath
-    }
+} elseif (-not [System.IO.Path]::IsPathRooted($InboxPath)) {
+    $InboxPath = Join-Path $RootPath $InboxPath
 }
 $processing = Join-Path $scanRoot "10_Processing"
 $output     = Join-Path $scanRoot "20_Output"
@@ -50,6 +60,7 @@ $needCheck  = Join-Path $scanRoot "90_NeedCheck"
 $errorDir   = Join-Path $scanRoot "99_Error"
 $logDir     = Join-Path $RootPath "logs"
 $logFile    = Join-Path $logDir "router-$(Get-Date -Format 'yyyy-MM').csv"
+$lockFile   = Join-Path $RootPath "run.lock"
 
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 if (-not (Test-Path $logFile)) {
@@ -94,144 +105,230 @@ function Write-LogRow {
     Add-Content -Path $logFile -Value $row -Encoding UTF8
 }
 
-$minAge = [int]$appsettings.watcher.min_file_age_seconds
-$nowTs  = Get-Date
-
-$pdfs = Get-ChildItem -Path $InboxPath -Filter "*.pdf" -Recurse -File -ErrorAction SilentlyContinue |
-    Where-Object { ($nowTs - $_.LastWriteTime).TotalSeconds -ge $minAge }
-
-if (-not $pdfs -or $pdfs.Count -eq 0) {
-    Write-Verbose "No PDFs to process in $InboxPath"
-    exit 0
+function Test-FileStable {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [int]$MinAgeSeconds = 10,
+        [int]$SizeCheckIntervalMs = 500
+    )
+    if (-not (Test-Path $Path)) { return $false }
+    $info1 = Get-Item $Path -ErrorAction SilentlyContinue
+    if (-not $info1) { return $false }
+    $age = (Get-Date) - $info1.LastWriteTime
+    if ($age.TotalSeconds -lt $MinAgeSeconds) { return $false }
+    $size1 = $info1.Length
+    Start-Sleep -Milliseconds $SizeCheckIntervalMs
+    $info2 = Get-Item $Path -ErrorAction SilentlyContinue
+    if (-not $info2) { return $false }
+    return ($size1 -eq $info2.Length)
 }
 
-Write-Host "Found $($pdfs.Count) PDF(s) in $InboxPath"
+function Get-EffectiveRoutingEntry {
+    param($RoutingEntry, $AppSettings)
+    if (-not $AppSettings.mail.test_mode) { return $RoutingEntry }
 
-foreach ($pdf in $pdfs) {
-    $original = $pdf.Name
-    $originalFullPath = $pdf.FullName
-    $processingPath = Join-Path $processing $original
+    $origTo = if ($RoutingEntry.to) { (@($RoutingEntry.to)) -join ', ' } else { '(none)' }
+    $origCc = if ($RoutingEntry.cc) { (@($RoutingEntry.cc)) -join ', ' } else { '' }
+    $origDesc = $origTo
+    if ($origCc) { $origDesc += " / cc: $origCc" }
 
-    $subfolderHint = Get-ClassFromSubfolder -PdfPath $originalFullPath -IncomingRoot $InboxPath
-
-    $cls = $null
-    try {
-        if (Test-Path $processingPath) {
-            $stamp = Get-Date -Format 'yyyyMMddHHmmssfff'
-            $processingPath = Join-Path $processing "${stamp}_$original"
-        }
-        Move-Item -Path $originalFullPath -Destination $processingPath -ErrorAction Stop
-
-        $cls = Get-PdfClass -PdfPath $processingPath -SubfolderHint $subfolderHint -Filename $original -Config $appsettings.classification
-
-        Write-Host ("  {0} -> {1} [{2} {3}] conf={4} method={5}" -f `
-            $original, $cls.Class, $cls.PaperSize, $cls.Orientation, $cls.Confidence, $cls.Method)
-
-        if ($cls.Mixed) {
-            $dest = Join-Path $needCheck $original
-            Move-Item $processingPath $dest -Force
-            Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes "ページサイズ混在"
-            continue
-        }
-
-        if ($cls.Class -eq "unknown") {
-            $dest = Join-Path $needCheck $original
-            Move-Item $processingPath $dest -Force
-            Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes "分類不能"
-            continue
-        }
-
-        $expectedSize = Get-ExpectedSize -Class $cls.Class
-        if ($cls.PaperSize -eq "unknown") {
-            $dest = Join-Path $needCheck $original
-            Move-Item $processingPath $dest -Force
-            Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes "想定外サイズ($([math]::Round($cls.WidthPts,0))x$([math]::Round($cls.HeightPts,0))pts)"
-            continue
-        }
-        if ($expectedSize -and $cls.PaperSize -ne $expectedSize) {
-            $dest = Join-Path $needCheck $original
-            Move-Item $processingPath $dest -Force
-            Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes "サイズ不一致(実際=$($cls.PaperSize) 期待=$expectedSize)"
-            continue
-        }
-
-        $expOri = $expectedOrientation[$cls.Class]
-        if ($cls.Orientation -ne $expOri) {
-            Repair-PdfOrientation -PdfPath $processingPath -ExpectedOrientation $expOri -CurrentOrientation $cls.Orientation | Out-Null
-            Write-Host "    rotated to $expOri"
-            $cls.Orientation = $expOri
-        }
-
-        $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($pdf.Name)
-        $sanitized = ($baseName -replace '[^a-zA-Z0-9_\-\.ぁ-んァ-ヶー一-龯]', '_')
-        $newName = "$($cls.Class)_${timestamp}_${sanitized}.pdf"
-        $outputDir = Join-Path $output $cls.Class
-        if (-not (Test-Path $outputDir)) { New-Item -ItemType Directory -Path $outputDir -Force | Out-Null }
-        $outputPath = Join-Path $outputDir $newName
-        Move-Item $processingPath $outputPath -Force
-
-        $sizeMb = (Get-Item $outputPath).Length / 1MB
-        $maxMb = [double]$appsettings.mail.max_attachment_mb
-        if ($sizeMb -gt $maxMb) {
-            $dest = Join-Path $needCheck $newName
-            Move-Item $outputPath $dest -Force
-            Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes "容量超過 $([math]::Round($sizeMb,1))MB"
-            continue
-        }
-
-        $routingEntry = $routing.$($cls.Class)
-        if (-not $routingEntry) {
-            $dest = Join-Path $needCheck $newName
-            Move-Item $outputPath $dest -Force
-            Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes "routing.json に $($cls.Class) なし"
-            continue
-        }
-
-        if ($DryRun) {
-            $sentPath = Join-Path $sent $newName
-            Move-Item $outputPath $sentPath -Force
-            Write-LogRow -Original $original -Cls $cls -Result "DryRun" -Dest ($routingEntry.to -join ';') -Notes "送信スキップ"
-            continue
-        }
-
-        Send-DocumentMail -RoutingEntry $routingEntry -AttachmentPath $outputPath -AppSettings $appsettings -TemplateVars @{
-            filename  = $newName
-            timestamp = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-        }
-
-        $sentPath = Join-Path $sent $newName
-        Move-Item $outputPath $sentPath -Force
-        Write-LogRow -Original $original -Cls $cls -Result "OK" -Dest ($routingEntry.to -join ';')
-
-    } catch {
-        Write-Warning "  Error processing ${original}: $_"
-        $clsForLog = if ($cls) { $cls } else { @{ Class="error"; PaperSize=""; Orientation=""; Method=""; Confidence=0 } }
-        $errPath = $null
-        if (Test-Path $processingPath) { $errPath = $processingPath }
-        elseif (Test-Path $originalFullPath) { $errPath = $originalFullPath }
-        if ($errPath) {
-            $errDest = Join-Path $errorDir $original
-            if (Test-Path $errDest) {
-                $stamp = Get-Date -Format 'yyyyMMddHHmmssfff'
-                $errDest = Join-Path $errorDir "${stamp}_$original"
-            }
-            try { Move-Item $errPath $errDest -Force } catch { Write-Warning "  Could not move to errors: $_" }
-        }
-        Write-LogRow -Original $original -Cls $clsForLog -Result "Error" -Notes $_.Exception.Message
-
-        if ($appsettings.mail.notify_on_error -and -not $DryRun) {
-            try {
-                Send-ErrorNotification `
-                    -To $appsettings.mail.notify_on_error `
-                    -Subject "[scan-router] エラー: $original" `
-                    -Body "ファイル: $original`n`nエラー: $($_.Exception.Message)`n`n詳細はログを確認: $logFile" `
-                    -AppSettings $appsettings
-            } catch {
-                Write-Warning "  Could not send error notification: $_"
-            }
-        }
+    return [pscustomobject]@{
+        to      = @([string]$AppSettings.mail.test_recipient)
+        cc      = @()
+        subject = "[TEST] " + [string]$RoutingEntry.subject
+        body    = "※ test_mode=true で送信されています。本来の宛先: $origDesc`n`n" + [string]$RoutingEntry.body
     }
 }
 
-Write-Host "Done."
+# --- run.lock 取得 ---
+$staleAfter = [int]$appsettings.watcher.lock_stale_after_minutes
+if (Test-Path $lockFile) {
+    $existingLock = Get-Item $lockFile -ErrorAction SilentlyContinue
+    if ($existingLock) {
+        $lockAge = (Get-Date) - $existingLock.LastWriteTime
+        if ($lockAge.TotalMinutes -gt $staleAfter) {
+            Write-Warning "Stale lock detected ($([math]::Round($lockAge.TotalMinutes,1)) min), removing"
+            Remove-Item $lockFile -Force -ErrorAction SilentlyContinue
+        } else {
+            Write-Host "Another instance is running (lock age: $([math]::Round($lockAge.TotalSeconds,0))s). Exiting."
+            exit 0
+        }
+    }
+}
+"$PID|$($env:COMPUTERNAME)|$(Get-Date -Format 'o')" | Out-File -FilePath $lockFile -Encoding UTF8 -Force
+
+try {
+    $minAge       = [int]$appsettings.watcher.min_file_age_seconds
+    $sizeCheckMs  = [int]$appsettings.watcher.size_check_interval_ms
+
+    $candidates = @(Get-ChildItem -Path $InboxPath -Filter "*.pdf" -Recurse -File -ErrorAction SilentlyContinue)
+    if ($candidates.Count -eq 0) {
+        Write-Verbose "No PDFs found in $InboxPath"
+        exit 0
+    }
+
+    $pdfs = @()
+    foreach ($c in $candidates) {
+        if (Test-FileStable -Path $c.FullName -MinAgeSeconds $minAge -SizeCheckIntervalMs $sizeCheckMs) {
+            $pdfs += $c
+        } else {
+            Write-Verbose "Skipping (unstable): $($c.Name)"
+        }
+    }
+
+    if ($pdfs.Count -eq 0) {
+        Write-Verbose "No stable PDFs to process."
+        exit 0
+    }
+
+    $mode = if ($effectiveDryRun) { "DRY-RUN (no file moves, no send)" }
+            elseif ($testMode)    { "LIVE (test_mode: -> test_recipient)" }
+            else                  { "LIVE" }
+    Write-Host "Found $($pdfs.Count) stable PDF(s) in $InboxPath  [mode: $mode]"
+
+    foreach ($pdf in $pdfs) {
+        $original         = $pdf.Name
+        $originalFullPath = $pdf.FullName
+        $cls              = $null
+        $processingPath   = $null
+        $outputPath       = $null
+
+        try {
+            $subfolderHint = Get-ClassFromSubfolder -PdfPath $originalFullPath -IncomingRoot $InboxPath
+            $cls = Get-PdfClass -PdfPath $originalFullPath -SubfolderHint $subfolderHint -Filename $original -Config $appsettings.classification
+
+            $expSize = Get-ExpectedSize -Class $cls.Class
+            $expOri  = $expectedOrientation[$cls.Class]
+
+            $needsRotation = ($cls.Class -and $expOri -and $cls.Orientation -ne $expOri -and $cls.Orientation -ne "unknown")
+
+            $sizeMb = (Get-Item $originalFullPath).Length / 1MB
+            $maxMb  = [double]$appsettings.mail.max_attachment_mb
+
+            $reasonNeedCheck = $null
+            if ($cls.Mixed) { $reasonNeedCheck = "ページサイズ混在" }
+            elseif ($cls.Class -eq "unknown") { $reasonNeedCheck = "分類不能" }
+            elseif ($cls.PaperSize -eq "unknown") { $reasonNeedCheck = "想定外サイズ($([math]::Round($cls.WidthPts,0))x$([math]::Round($cls.HeightPts,0))pts)" }
+            elseif ($expSize -and $cls.PaperSize -ne $expSize) { $reasonNeedCheck = "サイズ不一致(実=$($cls.PaperSize) 期待=$expSize)" }
+            elseif ($sizeMb -gt $maxMb) { $reasonNeedCheck = "容量超過 $([math]::Round($sizeMb,1))MB" }
+
+            $routingEntry    = if ($cls.Class -and -not $reasonNeedCheck) { $routing.$($cls.Class) } else { $null }
+            $effectiveRouting = if ($routingEntry) { Get-EffectiveRoutingEntry -RoutingEntry $routingEntry -AppSettings $appsettings } else { $null }
+            $plannedDest      = if ($effectiveRouting) { (@($effectiveRouting.to)) -join ';' } else { '(none)' }
+
+            $timestamp  = Get-Date -Format 'yyyyMMdd_HHmmss'
+            $baseName   = [System.IO.Path]::GetFileNameWithoutExtension($pdf.Name)
+            $sanitized  = ($baseName -replace '[^a-zA-Z0-9_\-\.ぁ-んァ-ヶー一-龯]', '_')
+            $plannedNewName = if ($cls.Class -and -not $reasonNeedCheck) { "$($cls.Class)_${timestamp}_${sanitized}.pdf" } else { $original }
+
+            $rotLabel = if ($needsRotation) { '90deg' } else { 'none' }
+            Write-Host ("  {0} -> {1} [{2} {3}] conf={4} method={5} rot={6} -> {7}" -f `
+                $original, $cls.Class, $cls.PaperSize, $cls.Orientation, $cls.Confidence, $cls.Method, $rotLabel, $plannedDest)
+
+            # ---- DryRun: 何も動かさず計画のみログ ----
+            if ($effectiveDryRun) {
+                $dryNotes = if ($reasonNeedCheck) {
+                    "[DryRun] NeedCheck 予定: $reasonNeedCheck"
+                } else {
+                    "[DryRun] rotate=$rotLabel 新名=$plannedNewName"
+                }
+                if ($testMode -and $effectiveRouting) { $dryNotes += " (test_mode 宛先上書き)" }
+                $result = if ($reasonNeedCheck) { "DryRun-NeedCheck" } else { "DryRun-OK" }
+                Write-LogRow -Original $original -Cls $cls -Result $result -Dest $plannedDest -Notes $dryNotes
+                continue
+            }
+
+            # ---- 実行モード: 10_Processing へロック取得目的の move ----
+            $processingPath = Join-Path $processing $original
+            if (Test-Path $processingPath) {
+                $stamp = Get-Date -Format 'yyyyMMddHHmmssfff'
+                $processingPath = Join-Path $processing "${stamp}_$original"
+            }
+            Move-Item -Path $originalFullPath -Destination $processingPath -ErrorAction Stop
+
+            # NeedCheck 行きならここで分岐
+            if ($reasonNeedCheck) {
+                $dest = Join-Path $needCheck $original
+                if (Test-Path $dest) { $dest = Join-Path $needCheck "$(Get-Date -Format 'yyyyMMddHHmmssfff')_$original" }
+                Move-Item $processingPath $dest -Force
+                Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes $reasonNeedCheck
+                continue
+            }
+
+            # 向き補正
+            if ($needsRotation) {
+                Repair-PdfOrientation -PdfPath $processingPath -ExpectedOrientation $expOri -CurrentOrientation $cls.Orientation | Out-Null
+                Write-Host "    rotated to $expOri"
+                $cls.Orientation = $expOri
+            }
+
+            # ファイル名統一して 20_Output へ
+            $newName = $plannedNewName
+            $outputDir = Join-Path $output $cls.Class
+            if (-not (Test-Path $outputDir)) { New-Item -ItemType Directory -Path $outputDir -Force | Out-Null }
+            $outputPath = Join-Path $outputDir $newName
+            if (Test-Path $outputPath) { $outputPath = Join-Path $outputDir "$(Get-Date -Format 'yyyyMMddHHmmssfff')_$newName" }
+            Move-Item $processingPath $outputPath -Force
+
+            if (-not $effectiveRouting) {
+                $dest = Join-Path $needCheck (Split-Path $outputPath -Leaf)
+                Move-Item $outputPath $dest -Force
+                Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes "routing.json に $($cls.Class) なし"
+                continue
+            }
+
+            # メール送信（成功で結果オブジェクトを返す。失敗は throw）
+            $sendResult = Send-DocumentMail -RoutingEntry $effectiveRouting -AttachmentPath $outputPath -AppSettings $appsettings -TemplateVars @{
+                filename  = Split-Path $outputPath -Leaf
+                timestamp = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+            }
+
+            if (-not ($sendResult -and $sendResult.Success)) {
+                throw "Send-DocumentMail returned non-success result"
+            }
+
+            # 送信成功確認後のみ 30_Sent へ
+            $sentPath = Join-Path $sent (Split-Path $outputPath -Leaf)
+            if (Test-Path $sentPath) { $sentPath = Join-Path $sent "$(Get-Date -Format 'yyyyMMddHHmmssfff')_$(Split-Path $outputPath -Leaf)" }
+            Move-Item $outputPath $sentPath -Force
+
+            $notes = $sendResult.Notes
+            if ($testMode) { $notes = "[test_mode] $notes" }
+            Write-LogRow -Original $original -Cls $cls -Result "OK" -Dest ((@($effectiveRouting.to)) -join ';') -Notes $notes
+
+        } catch {
+            Write-Warning "  Error processing ${original}: $_"
+            $clsForLog = if ($cls) { $cls } else { @{ Class="error"; PaperSize=""; Orientation=""; Method=""; Confidence=0 } }
+
+            if (-not $effectiveDryRun) {
+                $errSource = $null
+                foreach ($p in @($processingPath, $outputPath, $originalFullPath)) {
+                    if ($p -and (Test-Path $p)) { $errSource = $p; break }
+                }
+                if ($errSource) {
+                    $errDest = Join-Path $errorDir $original
+                    if (Test-Path $errDest) { $errDest = Join-Path $errorDir "$(Get-Date -Format 'yyyyMMddHHmmssfff')_$original" }
+                    try { Move-Item $errSource $errDest -Force } catch { Write-Warning "  Could not move to errors: $_" }
+                }
+
+                if ($appsettings.mail.notify_on_error) {
+                    try {
+                        Send-ErrorNotification -To $appsettings.mail.notify_on_error `
+                            -Subject "[scan-router] エラー: $original" `
+                            -Body "ファイル: $original`n`nエラー: $($_.Exception.Message)`n`n詳細: $logFile" `
+                            -AppSettings $appsettings
+                    } catch {
+                        Write-Warning "  Could not send error notification: $_"
+                    }
+                }
+            }
+            Write-LogRow -Original $original -Cls $clsForLog -Result "Error" -Notes $_.Exception.Message
+        }
+    }
+
+    Write-Host "Done."
+} finally {
+    if (Test-Path $lockFile) {
+        Remove-Item $lockFile -Force -ErrorAction SilentlyContinue
+    }
+}

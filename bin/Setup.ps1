@@ -30,7 +30,10 @@ if (Test-Path $pdfPigDll) {
         Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/PdfPig" -OutFile $nupkg -UseBasicParsing
         $extract = Join-Path $tmp "PdfPig_extracted"
         if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
-        Expand-Archive -Path $nupkg -DestinationPath $extract -Force
+        # PS 5.1 の Expand-Archive は .nupkg を拒否するので .zip にリネーム
+        $nupkgZip = "$nupkg.zip"
+        Move-Item -Path $nupkg -Destination $nupkgZip -Force
+        Expand-Archive -Path $nupkgZip -DestinationPath $extract -Force
         $dllSource = Get-ChildItem -Path "$extract\lib" -Recurse -Filter "UglyToad.PdfPig.dll" |
             Where-Object { $_.FullName -match 'netstandard2\.0|net6\.0|net8\.0' } |
             Select-Object -First 1

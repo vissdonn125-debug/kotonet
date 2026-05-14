@@ -1,3 +1,6 @@
+# Runtime lock
+run.lock
+
 # Secrets
 config/secrets.env
 *.env
