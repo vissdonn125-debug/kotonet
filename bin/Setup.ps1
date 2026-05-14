@@ -75,6 +75,33 @@ if ($tessCmd) {
     Write-Host "  Install (Phase 1.5+ 用): winget install --id UB-Mannheim.TesseractOCR"
 }
 
+# --- Ghostscript 確認 (Phase 2 AI Vision 用: PDF→PNG 変換) ---
+$gsCmd = $null
+foreach ($n in @("gswin64c", "gswin32c", "gs")) {
+    $c = Get-Command $n -ErrorAction SilentlyContinue
+    if ($c) { $gsCmd = $c; break }
+}
+if ($gsCmd) {
+    Write-Host "[OK] Ghostscript found: $($gsCmd.Source) (Phase 2 AI Vision 用)" -ForegroundColor Green
+    $gsVer = & $gsCmd.Source --version 2>$null
+    if ($gsVer) { Write-Host "    version: $gsVer" }
+} else {
+    Write-Host "[INFO] Ghostscript not found (Phase 2 で AI 利用時に必須、ai.provider=mock なら不要)"
+    Write-Host "  Install: winget install --id ArtifexSoftware.GhostScript"
+}
+
+# --- AI API キー確認 (Phase 2 用) ---
+$apiKeyEnv = "ANTHROPIC_API_KEY"
+$apiKey = [Environment]::GetEnvironmentVariable($apiKeyEnv)
+if ($apiKey) {
+    $masked = if ($apiKey.Length -gt 10) { $apiKey.Substring(0, 7) + "..." } else { "***" }
+    Write-Host "[OK] $apiKeyEnv set ($masked) (Phase 2 AI 用)" -ForegroundColor Green
+} else {
+    Write-Host "[INFO] $apiKeyEnv not set (ai.provider=anthropic 利用時に必要、mock なら不要)"
+    Write-Host "  Set: [Environment]::SetEnvironmentVariable('$apiKeyEnv', 'sk-ant-...', 'User')"
+    Write-Host "  または config\secrets.env を作成（テンプレート: config\secrets.env.example）"
+}
+
 # --- 設定ファイル確認 ---
 $configFiles = @("routing.json", "appsettings.json", "keywords.json")
 foreach ($f in $configFiles) {

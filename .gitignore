@@ -17,6 +17,7 @@ test_pdfs/*.pdf
 # Logs
 logs/*.csv
 logs/*.log
+logs/ai-quota-*.json
 
 # Library DLLs (installed by bin/Setup.ps1)
 bin/Lib/*.dll

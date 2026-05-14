@@ -37,6 +37,7 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "Classify-Pdf.ps1")
 . (Join-Path $PSScriptRoot "Fix-Orientation.ps1")
 . (Join-Path $PSScriptRoot "Send-Mail.ps1")
+. (Join-Path $PSScriptRoot "Invoke-AiClassify.ps1")
 
 $appsettingsPath = Join-Path $RootPath "config\appsettings.json"
 $routingPath     = Join-Path $RootPath "config\routing.json"
@@ -197,9 +198,34 @@ try {
             $subfolderHint = Get-ClassFromSubfolder -PdfPath $originalFullPath -IncomingRoot $InboxPath
             $cls = Get-PdfClass -PdfPath $originalFullPath -SubfolderHint $subfolderHint -Filename $original -Config $appsettings.classification
 
+            # 一次判定: rule-based の暫定値で AI 発火条件を判断
             $expSize = Get-ExpectedSize -Class $cls.Class
-            $expOri  = $expectedOrientation[$cls.Class]
+            $sizeMismatch = ($expSize -and $cls.PaperSize -ne $expSize -and $cls.PaperSize -ne "unknown")
 
+            # 二次判定: Phase 2 AI Vision フォールバック
+            $aiResult = $null
+            if ($appsettings.ai.enabled) {
+                $shouldTryAi = ($appsettings.ai.trigger_on_unknown -and $cls.Class -eq "unknown") `
+                            -or ($appsettings.ai.trigger_on_size_mismatch -and $sizeMismatch)
+                if ($shouldTryAi) {
+                    $trigger = if ($cls.Class -eq 'unknown') { 'unknown' } else { 'size_mismatch' }
+                    Write-Host "    -> AI fallback (trigger: $trigger, provider=$($appsettings.ai.provider))"
+                    $aiResult = Invoke-AiClassify -PdfPath $originalFullPath -AppSettings $appsettings
+                    if ($aiResult.Success -and -not $appsettings.ai.shadow_mode `
+                            -and [double]$aiResult.confidence -ge [double]$appsettings.ai.confidence_threshold) {
+                        Write-Host ("    -> AI override: {0} -> {1} (conf={2})" -f $cls.Class, $aiResult.document_type, [math]::Round([double]$aiResult.confidence,2))
+                        $cls.Class = [string]$aiResult.document_type
+                        $cls.Confidence = [double]$aiResult.confidence
+                        $cls.Method = "ai_$($aiResult.provider)"
+                        # PaperSize / Orientation は PDF メタデータが信頼できるので AI 値で上書きしない
+                        $expSize = Get-ExpectedSize -Class $cls.Class
+                    }
+                }
+            }
+            $aiNotesSuffix = if ($aiResult) { " " + (Format-AiNotesForLog -AiResult $aiResult -AppSettings $appsettings) } else { "" }
+
+            # 最終判定: AI 上書き反映後の $cls で expected を確定
+            $expOri = $expectedOrientation[$cls.Class]
             $needsRotation = ($cls.Class -and $expOri -and $cls.Orientation -ne $expOri -and $cls.Orientation -ne "unknown")
 
             $sizeMb = (Get-Item $originalFullPath).Length / 1MB
@@ -234,7 +260,7 @@ try {
                 }
                 if ($testMode -and $effectiveRouting) { $dryNotes += " (test_mode 宛先上書き)" }
                 $result = if ($reasonNeedCheck) { "DryRun-NeedCheck" } else { "DryRun-OK" }
-                Write-LogRow -Original $original -Cls $cls -Result $result -Dest $plannedDest -Notes $dryNotes
+                Write-LogRow -Original $original -Cls $cls -Result $result -Dest $plannedDest -Notes "$dryNotes$aiNotesSuffix"
                 continue
             }
 
@@ -251,7 +277,7 @@ try {
                 $dest = Join-Path $needCheck $original
                 if (Test-Path $dest) { $dest = Join-Path $needCheck "$(Get-Date -Format 'yyyyMMddHHmmssfff')_$original" }
                 Move-Item $processingPath $dest -Force
-                Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes $reasonNeedCheck
+                Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes "$reasonNeedCheck$aiNotesSuffix"
                 continue
             }
 
@@ -273,7 +299,7 @@ try {
             if (-not $effectiveRouting) {
                 $dest = Join-Path $needCheck (Split-Path $outputPath -Leaf)
                 Move-Item $outputPath $dest -Force
-                Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes "routing.json に $($cls.Class) なし"
+                Write-LogRow -Original $original -Cls $cls -Result "NeedCheck" -Notes "routing.json に $($cls.Class) なし$aiNotesSuffix"
                 continue
             }
 
@@ -294,7 +320,7 @@ try {
 
             $notes = $sendResult.Notes
             if ($testMode) { $notes = "[test_mode] $notes" }
-            Write-LogRow -Original $original -Cls $cls -Result "OK" -Dest ((@($effectiveRouting.to)) -join ';') -Notes $notes
+            Write-LogRow -Original $original -Cls $cls -Result "OK" -Dest ((@($effectiveRouting.to)) -join ';') -Notes "$notes$aiNotesSuffix"
 
         } catch {
             Write-Warning "  Error processing ${original}: $_"
@@ -322,7 +348,9 @@ try {
                     }
                 }
             }
-            Write-LogRow -Original $original -Cls $clsForLog -Result "Error" -Notes $_.Exception.Message
+            $errNotes = $_.Exception.Message
+            if ($aiNotesSuffix) { $errNotes += $aiNotesSuffix }
+            Write-LogRow -Original $original -Cls $clsForLog -Result "Error" -Notes $errNotes
         }
     }
 
